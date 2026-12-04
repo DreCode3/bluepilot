@@ -166,6 +166,9 @@ def touch_thread(end_event):
 DP_STALL_FILE = "/data/log/dogpilot_hardwared_stall.txt"
 DP_STALL_DUMP_S = 3.0
 DP_SLOW_CALL_S = 1.0
+# DogPilot: no full thermal read for this long means the temperatures are unknown (a zone read that never returns).
+# Road stalls seen so far were 5-20 s; the deviceState keep-alive also gives up at 30 s.
+DP_THERMAL_STALE_S = 30.0
 
 
 def _dp_open_stall_file():
@@ -191,12 +194,14 @@ class DPThermalCache:
 
   A sysfs thermal read occasionally blocks for 6-8 s on the road. When that happened inside hardware_thread,
   deviceState stopped and selfdrived raised commIssue ("TAKE CONTROL IMMEDIATELY"). Now a stuck read only
-  delays the temperatures; it is logged with the zone name once it returns."""
+  delays the temperatures; it is logged with the zone name once it returns. age() says how old the values are, so
+  hardware_thread can treat temperatures that stop updating as unknown (DP_THERMAL_STALE_S)."""
 
   def __init__(self, thermal_config):
     self.cfg = thermal_config
     self.lock = threading.Lock()
     self.values = self._read_all()
+    self.updated_at = time.monotonic()
 
   def _read_all(self):
     ret, slow = {}, {}
@@ -222,6 +227,7 @@ class DPThermalCache:
         vals = self._read_all()
         with self.lock:
           self.values = vals
+          self.updated_at = time.monotonic()
       except Exception:
         cloudlog.exception("dogpilot: thermal read failed")
       end_event.wait(DT_HW)
@@ -229,6 +235,18 @@ class DPThermalCache:
   def get(self):
     with self.lock:
       return dict(self.values)
+
+  def age(self):
+    """Seconds since the last full read of every zone."""
+    with self.lock:
+      return time.monotonic() - self.updated_at
+
+
+def dp_thermal_failsafe(thermal_status, thermal_age_s):
+  """DogPilot: the thermal status to publish when the temperatures may have stopped updating (see DP_THERMAL_STALE_S)."""
+  if thermal_age_s > DP_THERMAL_STALE_S and thermal_status < ThermalStatus.overheated:
+    return ThermalStatus.overheated
+  return thermal_status
 
 
 class DPDeviceStateKeepAlive:
@@ -385,6 +403,7 @@ def hardware_thread(end_event, hw_queue) -> None:
   thermal_config = HARDWARE.get_thermal_config()
   dp_thermal = DPThermalCache(thermal_config)
   threading.Thread(target=dp_thermal.run, args=(end_event,), daemon=True).start()
+  dp_thermal_stale = False
 
   fan_controller = FanController(int(1./DT_HW))
   chestnut = Chestnut()
@@ -502,6 +521,18 @@ def hardware_thread(end_event, hw_queue) -> None:
       elif current_band.max_temp is not None and all_comp_temp > current_band.max_temp:
         thermal_status = list(THERMAL_BANDS.keys())[band_idx + 1]
 
+    # DogPilot: temperatures that stopped updating are unknown: fail safe as overheated (no engaging, soft disable,
+    # fan at 100%) until a full read comes back; the bands above then step back down on the real values.
+    dp_thermal_age = dp_thermal.age()
+    thermal_status = dp_thermal_failsafe(thermal_status, dp_thermal_age)
+    if dp_thermal_age > DP_THERMAL_STALE_S:
+      if not dp_thermal_stale:
+        cloudlog.error(f"dogpilot: no thermal read for {dp_thermal_age:.0f} s, treating the device as overheated")
+      dp_thermal_stale = True
+    elif dp_thermal_stale:
+      cloudlog.warning("dogpilot: thermal reads are back")
+      dp_thermal_stale = False
+
     # **** starting logic ****
 
     startup_conditions["up_to_date"] = params.get("Offroad_ConnectivityNeeded") is None or params.get_bool("DisableUpdates") or params.get_bool("SnoozeUpdate")
@@ -539,7 +570,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     show_alert = (not onroad_conditions["device_temp_good"] or not startup_conditions["device_temp_engageable"]) and onroad_conditions["ignition"]
     set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", show_alert, extra_text=extra_text)
 
-    if show_alert:
+    if show_alert or dp_thermal_stale:  # DogPilot: full fan while the temperatures are unknown too
       msg.deviceState.fanSpeedPercentDesired = 100
 
     # Handle offroad/onroad transition
