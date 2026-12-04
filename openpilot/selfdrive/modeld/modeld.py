@@ -42,12 +42,17 @@ from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_drivi
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
+from openpilot.common.transformations.model import medmodel_intrinsics, sbigmodel_intrinsics
+from openpilot.selfdrive.modeld.dogpilot_offset import (DP_CURVE_FADE_MS2, DPCurveCentering, DPOffsetCurveFade,
+                                                        dp_faded_offset, dp_offset_for_speed, dp_shift_model_warp)
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 # BluePilot: JetLink, the big driving model on a computer on the USB-C port
 from openpilot.bluepilot import jetlink_adapter
 from openpilot.bluepilot.jetlink_adapter import telemetry as jetlink_telemetry
 # End BluePilot
+
+LaneChangeState = log.LaneChangeState
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -329,6 +334,20 @@ def main(demo=False):
   publish_state = PublishState()
   params = Params()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
+  # DogPilot: CameraOffset param (virtual lateral shift, + = left) for the stock runner, see dp_shift_model_warp.
+  # Any failure falls back to the unshifted warp. Setting changes are logged so drives can be split by them.
+  # DogPilotCurveCentering (strength, 0 = off) adds a shift toward the outside of curves, see DPCurveCentering.
+  dp_offset_target = 0.0
+  dp_offset = 0.0
+  dp_curve_strength = 0.0
+  dp_curve = DPCurveCentering(ModelConstants.X_IDXS, DT_MDL)
+  dp_fade = DPOffsetCurveFade(DT_MDL)  # DogPilotOffsetCurveFade: static offset faded in curves
+  dp_offset_fade = 0.0
+  dp_offset_high, dp_offset_low, dp_offset_by_speed = 0.0, 0.0, False
+  dp_height = 1.22
+  dp_settings_last = None
+  base_transform_main = np.zeros((3, 3), dtype=np.float32)
+  base_transform_extra = np.zeros((3, 3), dtype=np.float32)
 
   # setup filter to track dropped frames
   frame_dropped_filter = FirstOrderFilter(0., 10., 1. / ModelConstants.MODEL_RUN_FREQ)
@@ -397,15 +416,64 @@ def main(demo=False):
     v_ego = max(sm["carState"].vEgo, 0.)
     model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
     lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+    if sm.frame % 60 == 0:
+      try:
+        dp_settings = (float(params.get("CameraOffset", return_default=True) or 0.0),
+                       float(params.get("DogPilotCurveCentering", return_default=True) or 0.0),
+                       bool(params.get_bool("DogPilotCurveWideCap")),
+                       float(params.get("DogPilotMidSpeedFactor", return_default=True) or 0.0),
+                       bool(params.get_bool("LagdToggle")), round(float(model.lat_delay), 2),
+                       bool(params.get_bool("DogPilotOffsetBySpeed")),
+                       float(params.get("DogPilotCameraOffsetLow", return_default=True) or 0.0),
+                       float(params.get("DogPilotLookAhead", return_default=True) or 0.0),
+                       float(params.get("DogPilotOffsetCurveFade", return_default=True) or 0.0),
+                       float(params.get("DogPilotExitGainHold", return_default=True) or 0.0),
+                       # logged only: the boost acts in the car controller, so drive logs can split A/B passes by it
+                       float(params.get("DogPilotCurveBoost", return_default=True) or 1.0))
+        dp_offset_high = max(-0.35, min(0.35, dp_settings[0]))
+        dp_offset_by_speed = dp_settings[6]
+        dp_offset_low = max(-0.35, min(0.35, dp_settings[7]))
+        dp_offset_fade = max(0.0, min(1.0, dp_settings[9]))
+        dp_curve_strength = max(0.0, min(2.0, dp_settings[1]))
+        dp_curve.wide_cap = dp_settings[2]
+        if dp_settings != dp_settings_last:
+          # low_speed_lead, curve_early, plan_smooth and give_room were removed; logged as off so log readers keep working
+          cloudlog.event("dogpilot_settings", camera_offset=dp_settings[0], low_speed_lead=False,
+                         curve_centering=dp_settings[1], curve_fade=True, curve_early=False, curve_hold=True,
+                         curve_lc_hold=True, curve_fade_from=DP_CURVE_FADE_MS2[0], curve_wide_cap=dp_settings[2],
+                         mid_speed_factor=dp_settings[3], live_delay=dp_settings[4], lat_delay=dp_settings[5],
+                         plan_smooth=False, give_room=0.0, offset_by_speed=dp_settings[6],
+                         offset_low=dp_settings[7], look_ahead=dp_settings[8], offset_curve_fade=dp_settings[9],
+                         exit_gain_hold=dp_settings[10], curve_boost=dp_settings[11])
+          dp_settings_last = dp_settings
+      except Exception:
+        cloudlog.exception("dogpilot: reading settings failed")
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
       main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
-      model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
+      base_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
       has_wide_camera = use_extra_client or main_wide_camera
       extra_intrinsics = dc.wide_road.intrinsics if has_wide_camera else dc.narrow_road.intrinsics
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True).astype(np.float32)
+      base_transform_extra = get_warp_matrix(device_from_calib_euler, extra_intrinsics, True).astype(np.float32)
+      calib = sm["extrinsicsCalibration"]
+      dp_height = calib.height[0] if len(calib.height) else 1.22
       extrinsics_calibration_seen = True
+
+    # DogPilot: apply the static offset (eased, ~2 s) plus the curve-centering shift to the warp every frame
+    model_transform_main, model_transform_extra = base_transform_main, base_transform_extra
+    if extrinsics_calibration_seen:
+      try:
+        dp_offset_target = dp_faded_offset(dp_offset_for_speed(dp_offset_high, dp_offset_low, dp_offset_by_speed, v_ego),
+                                           dp_offset_fade, dp_fade.level)
+        dp_offset += 0.025 * (dp_offset_target - dp_offset)
+        dp_total = dp_offset + dp_curve.offset
+        if abs(dp_total) > 1e-4:
+          shifted_main = dp_shift_model_warp(base_transform_main, medmodel_intrinsics, dp_height, dp_total)
+          shifted_extra = dp_shift_model_warp(base_transform_extra, sbigmodel_intrinsics, dp_height, dp_total)
+          model_transform_main, model_transform_extra = shifted_main, shifted_extra
+      except Exception:
+        cloudlog.exception("dogpilot: camera offset failed, using unshifted warp")
 
     traffic_convention = np.zeros(2)
     traffic_convention[int(is_rhd)] = 1
@@ -489,6 +557,20 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
+
+      try:
+        lines, probs = model_output['lane_lines'][0, :, :, 0], model_output['lane_lines_prob'][0, 1::2]
+        dp_curve.update(lines[1], lines[2], float(probs[1]), float(probs[2]), v_ego, dp_curve_strength,
+                        sm['carControl'].latActive, hold=DH.lane_change_state != LaneChangeState.off)
+      except Exception:
+        cloudlog.exception("dogpilot: curve centering failed")
+        dp_curve.offset = dp_curve.target = 0.0
+        dp_curve.k = None
+      try:
+        dp_fade.update(dp_curve.k, v_ego, sm['carControl'].latActive, hold=DH.lane_change_state != LaneChangeState.off)
+      except Exception:
+        cloudlog.exception("dogpilot: offset curve fade failed")
+        dp_fade.level = 0.0
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)

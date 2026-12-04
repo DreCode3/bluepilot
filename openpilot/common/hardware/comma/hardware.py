@@ -16,6 +16,8 @@ from openpilot.common.hardware.base import HardwareBase, ThermalConfig, ThermalZ
 from openpilot.common.hardware.comma.pins import GPIO
 from openpilot.common.hardware.comma.amplifier import Amplifier
 
+DP_CPU_MAX_FREQ_KHZ = 2649600  # DogPilot: init.qcom.sh's value; the kernel clamps it to each policy's own maximum
+
 MODEM_STATE_PATH = "/dev/shm/modem"
 
 NetworkType = log.DeviceState.NetworkType
@@ -326,6 +328,14 @@ class HardwareComma(HardwareBase):
       # native per-core thermal-cpufreq cooling devices (thermal-cpufreq-0..7), pinning the cores to
       # 1.69 GHz even when cold -> starves the UI/RT processes -> commIssue. The kernel thermal framework
       # throttles max freq reactively by temperature; leave frequency management to it.
+      # DogPilot: but AGNOS itself still applies that cap at boot: comma.sh writes 1689600 and
+      # init.qcom.sh writes 2649600 to scaling_max_freq, and whichever service finishes last wins. On a
+      # 1.69 GHz boot, card + selfdrived + controlsd saturate CPU 4 (99%) -> selfdrivedLagging / commIssue,
+      # and engagement is refused (seen on AGNOS 18.5; not yet checked on 19.9). So when going onroad,
+      # restore init.qcom.sh's value once. This sets only the user limit; the kernel's thermal cooling
+      # devices still throttle below it by temperature.
+      if not powersave_enabled:
+        sudo_write(str(DP_CPU_MAX_FREQ_KHZ), f'/sys/devices/system/cpu/cpufreq/policy{n}/scaling_max_freq')
 
     # *** IRQ config ***
 

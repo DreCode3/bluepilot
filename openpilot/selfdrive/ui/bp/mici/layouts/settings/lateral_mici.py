@@ -16,6 +16,35 @@ class LateralLayoutMici(NavScroller):
     if back_callback is not None:
       self.set_back_callback(back_callback)
 
+    # --- DogPilot experiments (always visible) ---
+    self.dp_camera_offset = BigParamFloatControl(
+      "DogPilot: Camera Offset (m, - moves right)", "CameraOffset", min=-0.35, max=0.35, step=0.01,
+    )
+    self.dp_offset_by_speed = BigParamControlBP("DogPilot: Camera Offset by Speed", "DogPilotOffsetBySpeed")
+    self.dp_camera_offset_low = BigParamFloatControl(
+      "DogPilot: Town Camera Offset (m, to 50 mph)", "DogPilotCameraOffsetLow", min=-0.35, max=0.35, step=0.01,
+    )
+    self.dp_curve_centering = BigParamFloatControl(
+      "DogPilot: Curve Centering (0 = off)", "DogPilotCurveCentering", min=0.0, max=2.0, step=0.1,
+    )
+    self.dp_curve_wide_cap = BigParamControlBP("DogPilot: Curve Centering Wide Lanes", "DogPilotCurveWideCap")
+    self.dp_mid_speed_factor = BigParamFloatControl(
+      "DogPilot: Mid-Speed Factor (0 = off)", "DogPilotMidSpeedFactor", min=0.0, max=1.5, step=0.05,
+    )
+    self.dp_lookahead = BigParamFloatControl(
+      "DogPilot: Curve Look-Ahead (s, 0 = off)", "DogPilotLookAhead", min=0.0, max=0.30, step=0.05,
+    )
+    self.dp_offset_fade = BigParamFloatControl(
+      "DogPilot: Offset Fade in Curves (0 = off)", "DogPilotOffsetCurveFade", min=0.0, max=1.0, step=0.1,
+    )
+    self.dp_exit_hold = BigParamFloatControl(
+      "DogPilot: Exit Gain Hold (s, 0 = off)", "DogPilotExitGainHold", min=0.0, max=5.0, step=0.5,
+    )
+    self.dp_live_delay = BigParamControlBP("DogPilot: Live Steer Delay (off = fixed)", "LagdToggle")
+    self.dp_curve_boost = BigParamFloatControl(
+      "DogPilot: Tight-Curve Boost (1.0 = off)", "DogPilotCurveBoost", min=1.0, max=1.5, step=0.05,
+    )
+
     # --- Angle-mode-only items ---
     self.low_speed_factor = BigParamFloatControl(
       "Low Speed Adjustment Factor", "FordLowSpeedFactor_ang", min=0.5, max=1.5, step=0.01,
@@ -85,6 +114,17 @@ class LateralLayoutMici(NavScroller):
     )
 
     self._scroller.add_widgets([
+      self.dp_camera_offset,
+      self.dp_offset_by_speed,
+      self.dp_camera_offset_low,
+      self.dp_curve_centering,
+      self.dp_curve_wide_cap,
+      self.dp_curve_boost,
+      self.dp_mid_speed_factor,
+      self.dp_lookahead,
+      self.dp_offset_fade,
+      self.dp_exit_hold,
+      self.dp_live_delay,
       self.low_speed_factor,
       self.high_speed_factor,
       self.high_speed_dampening,
@@ -109,6 +149,9 @@ class LateralLayoutMici(NavScroller):
     ])
 
     self._refresh_toggles = (
+      ("DogPilotCurveWideCap", self.dp_curve_wide_cap),
+      ("LagdToggle", self.dp_live_delay),
+      ("DogPilotOffsetBySpeed", self.dp_offset_by_speed),
       ("disable_BP_lat_UI", self.disable_BP_lat),
       ("BlinkerPauseLaneChange", self.disable_lane_change_under_speed),
       ("enable_human_turn_detection_curv", self.enable_human_turn_detection),
