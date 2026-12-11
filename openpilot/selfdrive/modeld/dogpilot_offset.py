@@ -201,3 +201,78 @@ def dp_faded_offset(offset, fade, level):
   if fade <= 0.0:
     return offset
   return offset * (1.0 - min(fade, 1.0) * level)
+
+
+DP_OFFSET_EASE = 0.025     # per frame toward the target: ~2 s at 20 Hz (as in modeld.py)
+DP_OFFSET_MAX_M = 0.35     # CameraOffset and DogPilotCameraOffsetLow are clamped to +-this
+
+
+class DPModelOverlay:
+  """DogPilot's model-side settings for sunnypilot's runner (sunnypilot/modeld_v2, which runs every model picked from
+  the list and every JetLink big model): CameraOffset with offset by speed and the curve fade, and curve centering.
+  The same helpers and the same arithmetic as selfdrive/modeld/modeld.py, gathered so the other runner needs only
+  three calls: read_settings() every 60 frames, transforms() every frame, after_output() after each model output.
+  It replaces sunnypilot's CameraOffsetHelper there, so CameraOffset is applied once."""
+
+  def __init__(self, x_samples, dt=0.05):
+    self.curve = DPCurveCentering(x_samples, dt)
+    self.fade = DPOffsetCurveFade(dt)
+    self.high, self.low, self.by_speed = 0.0, 0.0, False
+    self.fade_amount = 0.0
+    self.strength = 0.0
+    self.offset = 0.0          # eased static offset now (m, + = car moves left)
+    self.height = 1.22
+    self.settings_last = None
+
+  def read_settings(self, params, lat_delay):
+    """Read the params. Returns the dogpilot_settings log fields when they changed since the last call, else None."""
+    def f(key, default):
+      return float(params.get(key, return_default=True) or default)
+    s = (f("CameraOffset", 0.0), f("DogPilotCurveCentering", 0.0), bool(params.get_bool("DogPilotCurveWideCap")),
+         f("DogPilotMidSpeedFactor", 0.0), bool(params.get_bool("LagdToggle")), round(float(lat_delay), 2),
+         bool(params.get_bool("DogPilotOffsetBySpeed")), f("DogPilotCameraOffsetLow", 0.0), f("DogPilotLookAhead", 0.0),
+         f("DogPilotOffsetCurveFade", 0.0), f("DogPilotExitGainHold", 0.0), f("DogPilotCurveBoost", 1.0))
+    self.high = max(-DP_OFFSET_MAX_M, min(DP_OFFSET_MAX_M, s[0]))
+    self.by_speed = s[6]
+    self.low = max(-DP_OFFSET_MAX_M, min(DP_OFFSET_MAX_M, s[7]))
+    self.fade_amount = max(0.0, min(1.0, s[9]))
+    self.strength = max(0.0, min(2.0, s[1]))
+    self.curve.wide_cap = s[2]
+    if s == self.settings_last:
+      return None
+    self.settings_last = s
+    # the same fields as modeld.py's line (removed features logged as off), plus which runner wrote it
+    return {"camera_offset": s[0], "low_speed_lead": False, "curve_centering": s[1], "curve_fade": True,
+            "curve_early": False, "curve_hold": True, "curve_lc_hold": True, "curve_fade_from": DP_CURVE_FADE_MS2[0],
+            "curve_wide_cap": s[2], "mid_speed_factor": s[3], "live_delay": s[4], "lat_delay": s[5],
+            "plan_smooth": False, "give_room": 0.0, "offset_by_speed": s[6], "offset_low": s[7], "look_ahead": s[8],
+            "offset_curve_fade": s[9], "exit_gain_hold": s[10], "curve_boost": s[11], "runner": "modeld_v2"}
+
+  def set_height(self, calib):
+    """extrinsicsCalibration message: camera height for the shift."""
+    self.height = calib.height[0] if len(calib.height) else 1.22
+
+  def transforms(self, base_main, base_extra, main_intrinsics, extra_intrinsics, v_ego):
+    """Ease the static offset toward this speed's (faded) target; return the two warps shifted by it plus the curve
+    shift. Model intrinsics: medmodel for the main warp, sbigmodel for the extra (wide) one."""
+    target = dp_faded_offset(dp_offset_for_speed(self.high, self.low, self.by_speed, v_ego), self.fade_amount,
+                             self.fade.level)
+    self.offset += DP_OFFSET_EASE * (target - self.offset)
+    total = self.offset + self.curve.offset
+    if abs(total) <= 1e-4:
+      return base_main, base_extra
+    return (dp_shift_model_warp(base_main, main_intrinsics, self.height, total),
+            dp_shift_model_warp(base_extra, extra_intrinsics, self.height, total))
+
+  def after_output(self, lane_lines, lane_line_probs, v_ego, lat_active, lane_change):
+    """lane_lines: model_output['lane_lines'][0, :, :, 0]; lane_line_probs: model_output['lane_lines_prob'][0, 1::2].
+    Updates curve centering, then the offset fade from the curvature it found."""
+    try:
+      self.curve.update(lane_lines[1], lane_lines[2], float(lane_line_probs[1]), float(lane_line_probs[2]), v_ego,
+                        self.strength, lat_active, hold=lane_change)
+    except Exception:
+      self.curve.offset = self.curve.target = 0.0
+      self.curve.k = None
+      raise
+    finally:
+      self.fade.update(self.curve.k, v_ego, lat_active, hold=lane_change)

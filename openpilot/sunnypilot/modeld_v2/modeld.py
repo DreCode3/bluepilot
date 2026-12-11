@@ -46,7 +46,10 @@ from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
-from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
+# DogPilot: model-side settings (CameraOffset with offset by speed and curve fade, curve centering), as in modeld.py
+from openpilot.common.transformations.model import medmodel_intrinsics, sbigmodel_intrinsics
+from openpilot.selfdrive.modeld.dogpilot_offset import DPModelOverlay
+# End DogPilot
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
@@ -376,7 +379,12 @@ def main(demo=False):
   buf_main, buf_extra = None, None
   meta_main = FrameMeta()
   meta_extra = FrameMeta()
-  camera_offset_helper = CameraOffsetHelper()
+  # DogPilot: replaces sunnypilot's CameraOffsetHelper; the warps from calibration are kept unshifted and shifted
+  # every frame. Any failure falls back to the unshifted warp.
+  dp = DPModelOverlay(ModelConstants.X_IDXS, DT_MDL)
+  base_transform_main = np.zeros((3, 3), dtype=np.float32)
+  base_transform_extra = np.zeros((3, 3), dtype=np.float32)
+  # End DogPilot
 
 
   if demo:
@@ -436,17 +444,31 @@ def main(demo=False):
     if sm.frame % 60 == 0:
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
-      camera_offset_helper.set_offset(params.get("CameraOffset", return_default=True))
       blendful_enabled = params.get_bool("Blendful")
+      try:  # DogPilot
+        if (dp_log := dp.read_settings(params, model.lat_delay)) is not None:
+          cloudlog.event("dogpilot_settings", **dp_log)
+      except Exception:
+        cloudlog.exception("dogpilot: reading settings failed")
     lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
       main_intrinsics = dc.wide_road.intrinsics if main_wide_camera else dc.narrow_road.intrinsics
-      model_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
-      model_transform_extra = get_warp_matrix(device_from_calib_euler, dc.wide_road.intrinsics, True).astype(np.float32)
-      model_transform_main, model_transform_extra = camera_offset_helper.update(model_transform_main, model_transform_extra, sm, main_wide_camera)
+      base_transform_main = get_warp_matrix(device_from_calib_euler, main_intrinsics, False).astype(np.float32)
+      base_transform_extra = get_warp_matrix(device_from_calib_euler, dc.wide_road.intrinsics, True).astype(np.float32)
+      dp.set_height(sm["extrinsicsCalibration"])
       live_calib_seen = True
+
+    # DogPilot: static offset (eased, ~2 s) plus the curve-centering shift, applied to the warp every frame
+    model_transform_main, model_transform_extra = base_transform_main, base_transform_extra
+    if live_calib_seen:
+      try:
+        model_transform_main, model_transform_extra = dp.transforms(base_transform_main, base_transform_extra,
+                                                                    medmodel_intrinsics, sbigmodel_intrinsics, v_ego)
+      except Exception:
+        cloudlog.exception("dogpilot: camera offset failed, using unshifted warp")
+    # End DogPilot
 
     traffic_convention = np.zeros(2)
     traffic_convention[int(is_rhd)] = 1
@@ -548,6 +570,11 @@ def main(demo=False):
       mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
       mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
+      try:  # DogPilot: curve centering and the offset fade read this frame's lane lines
+        dp.after_output(model_output['lane_lines'][0, :, :, 0], model_output['lane_lines_prob'][0, 1::2], v_ego,
+                        sm['carControl'].latActive, DH.lane_change_state != log.LaneChangeState.off)
+      except Exception:
+        cloudlog.exception("dogpilot: curve centering failed")
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)

@@ -10,7 +10,7 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.dogpilot_offset import (DP_CURVE_FADE_MS2, DP_CURVE_MAX_M, DP_CURVE_RATE_MS, DPCurveCentering,
                                                         DPOffsetCurveFade, dp_faded_offset, dp_offset_for_speed,
-                                                        dp_shift_model_warp)
+                                                        dp_shift_model_warp, DPModelOverlay)
 
 H = 1.40
 RPY = np.radians([0.0, 2.5, -2.9])  # a pitched, yawed mount, like the car this was written for
@@ -271,3 +271,76 @@ class TestDogPilotOffsetCurveFade(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+class FakeParams:
+  def __init__(self, **kv):
+    self.kv = kv
+
+  def get(self, key, return_default=False):
+    return self.kv.get(key)
+
+  def get_bool(self, key):
+    return bool(self.kv.get(key, False))
+
+
+class TestDogPilotModelOverlay(unittest.TestCase):
+  """sunnypilot's runner (modeld_v2) gets DogPilot's model-side settings through DPModelOverlay."""
+  P = {"CameraOffset": -0.25, "DogPilotOffsetBySpeed": True, "DogPilotCameraOffsetLow": 0.0,
+       "DogPilotOffsetCurveFade": 0.6, "DogPilotCurveCentering": 1.0}
+
+  def setUp(self):
+    self.base_m = get_warp_matrix(RPY, next(v for k, v in DEVICE_CAMERAS.items() if k[0] == "mici").narrow_road.intrinsics)
+    self.base_e = get_warp_matrix(RPY, next(v for k, v in DEVICE_CAMERAS.items() if k[0] == "mici").wide_road.intrinsics, True)
+
+  def run_seq(self, ks, vs):
+    """The overlay vs modeld.py's inline arithmetic on the same frames: (overlay warps, inline warps) per frame."""
+    o = DPModelOverlay(ModelConstants.X_IDXS)
+    o.read_settings(FakeParams(**self.P), 0.2)
+    o.height = H
+    cc, fade, off, out = DPCurveCentering(ModelConstants.X_IDXS), DPOffsetCurveFade(), 0.0, []
+    for k, v in zip(ks, vs, strict=True):
+      wm, we = o.transforms(self.base_m, self.base_e, medmodel_intrinsics, sbigmodel_intrinsics, v)
+      tgt = dp_faded_offset(dp_offset_for_speed(-0.25, 0.0, True, v), 0.6, fade.level)
+      off += 0.025 * (tgt - off)
+      tot = off + cc.offset
+      im = dp_shift_model_warp(self.base_m, medmodel_intrinsics, H, tot) if abs(tot) > 1e-4 else self.base_m
+      ie = dp_shift_model_warp(self.base_e, sbigmodel_intrinsics, H, tot) if abs(tot) > 1e-4 else self.base_e
+      out.append((wm, we, im, ie))
+      left, right = lanes(k, 0.0)
+      lines = np.stack([left - 3.5, left, right, right + 3.5])
+      o.after_output(lines, np.array([0.9, 0.9, 0.9, 0.9]), v, True, False)
+      cc.update(left, right, 0.9, 0.9, v, 1.0, True)
+      fade.update(cc.k, v, True)
+    return o, out
+
+  def test_matches_modeld_inline(self):
+    ks = np.concatenate([np.zeros(200), np.full(200, 0.002), np.zeros(200)])
+    vs = np.concatenate([np.linspace(30.0, 15.0, 300), np.linspace(15.0, 33.0, 300)])
+    _, out = self.run_seq(ks, vs)
+    for wm, we, im, ie in out:
+      np.testing.assert_allclose(wm, im, rtol=0, atol=1e-6)
+      np.testing.assert_allclose(we, ie, rtol=0, atol=1e-6)
+
+  def test_offset_by_speed_and_fade(self):
+    o, _ = self.run_seq(np.zeros(400), np.full(400, 31.3))   # 70 mph straight: full CameraOffset
+    self.assertAlmostEqual(o.offset, -0.25, places=3)
+    o, _ = self.run_seq(np.zeros(400), np.full(400, 13.4))   # 30 mph straight: town value 0
+    self.assertAlmostEqual(o.offset, 0.0, places=3)
+    o, _ = self.run_seq(np.full(400, 0.002), np.full(400, 31.3))   # 70 mph curve (2 m/s^2): faded by 0.6
+    self.assertAlmostEqual(o.offset, -0.25 * 0.4, places=2)
+
+  def test_settings_line_and_clamps(self):
+    o = DPModelOverlay(ModelConstants.X_IDXS)
+    line = o.read_settings(FakeParams(CameraOffset=-0.9, DogPilotCurveCentering=5.0), 0.234)
+    self.assertEqual((line["camera_offset"], line["lat_delay"], line["runner"], line["low_speed_lead"]),
+                     (-0.9, 0.23, "modeld_v2", False))
+    self.assertEqual((o.high, o.strength), (-0.35, 2.0))
+    self.assertIsNone(o.read_settings(FakeParams(CameraOffset=-0.9, DogPilotCurveCentering=5.0), 0.234))
+
+  def test_zero_settings_leave_the_warp_alone(self):
+    o = DPModelOverlay(ModelConstants.X_IDXS)
+    o.read_settings(FakeParams(), 0.2)
+    wm, we = o.transforms(self.base_m, self.base_e, medmodel_intrinsics, sbigmodel_intrinsics, 30.0)
+    self.assertIs(wm, self.base_m)
+    self.assertIs(we, self.base_e)
