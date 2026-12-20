@@ -268,6 +268,9 @@ class LateralLayoutMici(NavScroller):
     self.custom_path_offset_ang.set_enabled(tuning and lane_pos_ang)
     self.lane_centering_strength_ang.set_visible(is_angle)
     self.lane_centering_strength_ang.set_enabled(tuning and lane_pos_ang)
+    # DogPilot: the angle-mode experiments act only in angle mode (as sunnylink shows them)
+    for item in (self.dp_curve_boost, self.dp_mid_speed_factor, self.dp_lookahead, self.dp_exit_hold):
+      item.set_visible(is_angle)
     self.blinker_min_speed.set_enabled(ui_state.params.get_bool("BlinkerPauseLaneChange"))
     # as on the comma 3X: the blind spot delay needs a car with blind spot monitoring and a timed or nudgeless change
     # (sunnypilot's ui_state clears the param for a car without it)
