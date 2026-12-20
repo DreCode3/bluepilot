@@ -238,6 +238,12 @@ class DPThermalCache:
     with self.lock:
       return dict(self.values)
 
+  def snapshot(self):
+    """(values, read_at): the latest values and the time of the read that produced them, taken together, so the age
+    hardware_thread checks belongs to the temperatures it publishes even if a read finishes in between."""
+    with self.lock:
+      return dict(self.values), self.updated_at
+
   def age(self):
     """Seconds since the last full read of every zone."""
     with self.lock:
@@ -476,7 +482,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       continue
 
     msg = messaging.new_message('deviceState', valid=True)
-    msg.deviceState = dp_thermal.get()  # DogPilot: was thermal_config.get_msg(), which could block 6-8 s
+    dp_thermal_values, dp_thermal_read_at = dp_thermal.snapshot()
+    msg.deviceState = dp_thermal_values  # DogPilot: was thermal_config.get_msg(), which could block 6-8 s
     msg.deviceState.deviceType = HARDWARE.get_device_type()
 
     try:
@@ -546,7 +553,7 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     # DogPilot: temperatures that stopped updating are unknown: fail safe as overheated (no engaging, soft disable,
     # fan at 100%) until a full read comes back; the bands above then step back down on the real values.
-    dp_thermal_age = dp_thermal.age()
+    dp_thermal_age = time.monotonic() - dp_thermal_read_at  # the age of the values published above
     thermal_status = dp_thermal_failsafe(thermal_status, dp_thermal_age)
     if dp_thermal_age > DP_THERMAL_STALE_S:
       if not dp_thermal_stale:

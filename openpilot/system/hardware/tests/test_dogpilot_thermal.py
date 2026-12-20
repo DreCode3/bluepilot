@@ -75,6 +75,9 @@ class TestDogPilotThermalCacheAge(unittest.TestCase):
       t.join(1.0)
     self.assertEqual(cache.get()["cpuTempC"], [45.0, 60.0])
     self.assertLess(cache.age(), 0.25)
+    vals, read_at = cache.snapshot()                              # values and their read time, taken together
+    self.assertEqual(vals["cpuTempC"], [45.0, 60.0])
+    self.assertAlmostEqual(time.monotonic() - read_at, cache.age(), delta=0.05)
 
 
 if __name__ == "__main__":
