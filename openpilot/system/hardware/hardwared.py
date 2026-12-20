@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import faulthandler
 import fcntl
 import os
 import queue
@@ -8,6 +9,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict, namedtuple
+from dataclasses import fields
 
 import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log
@@ -160,6 +162,149 @@ def touch_thread(end_event):
       time.sleep(DT_HW)
 
 
+# DogPilot: stall diagnostics. A >3 s gap in the main loop dumps every thread's Python stack to this file
+# (faulthandler's watchdog runs in C, so it works even if a stuck call holds the GIL), and slow queries in
+# hw_state_thread are logged by name. No behaviour change.
+DP_STALL_FILE = "/data/log/dogpilot_hardwared_stall.txt"
+DP_STALL_DUMP_S = 3.0
+DP_SLOW_CALL_S = 1.0
+# DogPilot: no full thermal read for this long means the temperatures are unknown (a zone read that never returns).
+# Road stalls seen so far were 5-20 s; the deviceState keep-alive also gives up at 30 s.
+DP_THERMAL_STALE_S = 30.0
+
+
+def _dp_open_stall_file():
+  try:
+    if os.path.exists(DP_STALL_FILE) and os.path.getsize(DP_STALL_FILE) > 1_000_000:
+      os.replace(DP_STALL_FILE, DP_STALL_FILE + ".old")
+    return open(DP_STALL_FILE, "a")
+  except Exception:
+    cloudlog.exception("dogpilot: cannot open hardwared stall file")
+    return None
+
+
+def _dp_timed(times, name, fn, *args):
+  t0 = time.monotonic()
+  try:
+    return fn(*args)
+  finally:
+    times[name] = round(time.monotonic() - t0, 3)
+
+
+class DPThermalCache:
+  """DogPilot: read the thermal zones on their own thread and let deviceState use the latest values.
+
+  A sysfs thermal read occasionally blocks for 6-8 s on the road. When that happened inside hardware_thread,
+  deviceState stopped and selfdrived raised commIssue ("TAKE CONTROL IMMEDIATELY"). Now a stuck read only
+  delays the temperatures; it is logged with the zone name once it returns. age() says how old the values are, so
+  hardware_thread can treat temperatures that stop updating as unknown (DP_THERMAL_STALE_S)."""
+
+  def __init__(self, thermal_config):
+    self.cfg = thermal_config
+    self.lock = threading.Lock()
+    self.values = self._read_all()
+    self.updated_at = time.monotonic()
+
+  def _read_all(self):
+    ret, slow = {}, {}
+    for f in fields(self.cfg):
+      v = getattr(self.cfg, f.name)
+      if v is None:
+        continue
+      vals = []
+      for zone in (v if isinstance(v, list) else [v]):
+        t0 = time.monotonic()
+        vals.append(zone.read())
+        dt = time.monotonic() - t0
+        if dt > DP_SLOW_CALL_S:
+          slow[zone.name] = round(dt, 2)
+      ret[f.name + "TempC"] = vals if isinstance(v, list) else vals[0]
+    if slow:
+      cloudlog.warning(f"dogpilot: slow thermal read {slow}")
+    return ret
+
+  def run(self, end_event):
+    while not end_event.is_set():
+      try:
+        vals = self._read_all()
+        with self.lock:
+          self.values = vals
+          self.updated_at = time.monotonic()
+      except Exception:
+        cloudlog.exception("dogpilot: thermal read failed")
+      end_event.wait(DT_HW)
+
+  def get(self):
+    with self.lock:
+      return dict(self.values)
+
+  def age(self):
+    """Seconds since the last full read of every zone."""
+    with self.lock:
+      return time.monotonic() - self.updated_at
+
+
+def dp_thermal_failsafe(thermal_status, thermal_age_s):
+  """DogPilot: the thermal status to publish when the temperatures may have stopped updating (see DP_THERMAL_STALE_S)."""
+  if thermal_age_s > DP_THERMAL_STALE_S and thermal_status < ThermalStatus.overheated:
+    return ThermalStatus.overheated
+  return thermal_status
+
+
+class DPDeviceStateKeepAlive:
+  """DogPilot: keep deviceState flowing while hardware_thread is stuck in a slow sysfs read.
+
+  On the road every sysfs hardware read (thermal zones, power draw, ...) occasionally blocks for 5-20 s
+  at once. hardware_thread does several per loop, so deviceState stopped and selfdrived raised commIssue
+  ("TAKE CONTROL IMMEDIATELY"). If no real deviceState has gone out for KEEPALIVE_AFTER_S, this republishes
+  the last one at the normal 2 Hz, for at most KEEPALIVE_MAX_S per stall, so a hardwared that is really
+  dead still triggers the usual alert. Each stall is logged with its length."""
+  KEEPALIVE_AFTER_S = 0.75
+  KEEPALIVE_MAX_S = 30.0
+
+  def __init__(self, pm):
+    self.pm = pm
+    self.lock = threading.Lock()
+    self.last_bytes = None
+    self.last_real = time.monotonic()
+    self.last_sent = self.last_real
+    self.repeats = 0
+
+  def send(self, msg):
+    dat = msg.to_bytes()
+    with self.lock:
+      self.pm.send("deviceState", dat)
+      now = time.monotonic()
+      if self.repeats:
+        cloudlog.warning(f"dogpilot: deviceState kept alive {self.repeats}x over a {now - self.last_real:.1f} s hardwared stall")
+        self.repeats = 0
+      self.last_bytes = dat
+      self.last_real = self.last_sent = now
+
+  def tick(self):
+    with self.lock:
+      now = time.monotonic()
+      stalled = now - self.last_real
+      if self.last_bytes is None or stalled < self.KEEPALIVE_AFTER_S or stalled > self.KEEPALIVE_MAX_S:
+        return False
+      if now - self.last_sent < DT_HW:
+        return False
+      msg = messaging.new_message('deviceState', valid=True)
+      msg.deviceState = messaging.log_from_bytes(self.last_bytes).deviceState
+      self.pm.send("deviceState", msg)
+      self.last_sent = now
+      self.repeats += 1
+      return True
+
+  def run(self, end_event):
+    while not end_event.is_set():
+      try:
+        self.tick()
+      except Exception:
+        cloudlog.exception("dogpilot: deviceState keep-alive failed")
+      end_event.wait(0.1)
+
+
 def hw_state_thread(end_event, hw_queue):
   """Handles non critical hardware state, and sends over queue"""
   count = 0
@@ -186,20 +331,21 @@ def hw_state_thread(end_event, hw_queue):
     # these are expensive calls. update every 10s or when USB devices change
     if (count % int(10. / DT_HW)) == 0 or usb_changed:
       prev_usb_topology = usb_topology
+      times = {}
       try:
-        network_type = HARDWARE.get_network_type()
-        modem_temps = HARDWARE.get_modem_temperatures()
+        network_type = _dp_timed(times, "get_network_type", HARDWARE.get_network_type)
+        modem_temps = _dp_timed(times, "get_modem_temperatures", HARDWARE.get_modem_temperatures)
         if len(modem_temps) == 0 and prev_hw_state is not None:
           modem_temps = prev_hw_state.modem_temps
 
-        tx, rx = HARDWARE.get_modem_data_usage()
+        tx, rx = _dp_timed(times, "get_modem_data_usage", HARDWARE.get_modem_data_usage)
 
         hw_state = HardwareState(
           network_type=network_type,
-          network_info=HARDWARE.get_network_info(),
-          network_strength=HARDWARE.get_network_strength(network_type),
+          network_info=_dp_timed(times, "get_network_info", HARDWARE.get_network_info),
+          network_strength=_dp_timed(times, "get_network_strength", HARDWARE.get_network_strength, network_type),
           network_stats={'wwanTx': tx, 'wwanRx': rx},
-          network_metered=HARDWARE.get_network_metered(network_type),
+          network_metered=_dp_timed(times, "get_network_metered", HARDWARE.get_network_metered, network_type),
           modem_temps=modem_temps,
           usb_state=get_usb_state(),
         )
@@ -212,6 +358,8 @@ def hw_state_thread(end_event, hw_queue):
         prev_hw_state = hw_state
       except Exception:
         cloudlog.exception("Error getting hardware state")
+      if times and max(times.values()) > DP_SLOW_CALL_S:
+        cloudlog.warning(f"dogpilot: slow hardware query {times}")
 
     count += 1
     time.sleep(DT_HW)
@@ -220,6 +368,8 @@ def hw_state_thread(end_event, hw_queue):
 def hardware_thread(end_event, hw_queue) -> None:
   system_stats = LinuxSystemStats() if sys.platform == "linux" else None
   pm = messaging.PubMaster(['deviceState'])
+  dp_keepalive = DPDeviceStateKeepAlive(pm)
+  threading.Thread(target=dp_keepalive.run, args=(end_event,), daemon=True).start()
   sm = messaging.SubMaster(["peripheralState", "gpsLocationExternal", "selfdriveState", "pandaStates", "chestnutState"], poll="pandaStates")
   # BluePilot: a DC charge OBD session (bluepilot/selfdrive/dc_charge) holds the device offroad
   sm_bp = messaging.SubMaster(["dcChargeBP"]) if is_bluepilot() else None
@@ -270,6 +420,9 @@ def hardware_thread(end_event, hw_queue) -> None:
 
   HARDWARE.initialize_hardware()
   thermal_config = HARDWARE.get_thermal_config()
+  dp_thermal = DPThermalCache(thermal_config)
+  threading.Thread(target=dp_thermal.run, args=(end_event,), daemon=True).start()
+  dp_thermal_stale = False
 
   fan_controller = FanController(int(1./DT_HW))
   chestnut = Chestnut()
@@ -282,7 +435,16 @@ def hardware_thread(end_event, hw_queue) -> None:
   onroad_conditions["not_tici"] = not is_unsupported_combo
   set_offroad_alert_if_changed("Offroad_TiciSupport", is_unsupported_combo, extra_text=build_metadata.channel)
 
+  dp_stall_file = _dp_open_stall_file()
+  dp_last_iter = time.monotonic()
+
   while not end_event.is_set():
+    if dp_stall_file is not None:
+      faulthandler.dump_traceback_later(DP_STALL_DUMP_S, repeat=False, file=dp_stall_file)
+    dp_now = time.monotonic()
+    if dp_now - dp_last_iter > 2.0:
+      cloudlog.warning(f"dogpilot: hardwared main loop stalled {dp_now - dp_last_iter:.1f} s (stacks in {DP_STALL_FILE} if > {DP_STALL_DUMP_S} s)")
+    dp_last_iter = dp_now
     sm.update(PANDA_STATES_TIMEOUT)
 
     pandaStates = sm['pandaStates']
@@ -314,7 +476,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       continue
 
     msg = messaging.new_message('deviceState', valid=True)
-    msg.deviceState = thermal_config.get_msg()
+    msg.deviceState = dp_thermal.get()  # DogPilot: was thermal_config.get_msg(), which could block 6-8 s
     msg.deviceState.deviceType = HARDWARE.get_device_type()
 
     try:
@@ -382,6 +544,18 @@ def hardware_thread(end_event, hw_queue) -> None:
       elif current_band.max_temp is not None and all_comp_temp > current_band.max_temp:
         thermal_status = list(THERMAL_BANDS.keys())[band_idx + 1]
 
+    # DogPilot: temperatures that stopped updating are unknown: fail safe as overheated (no engaging, soft disable,
+    # fan at 100%) until a full read comes back; the bands above then step back down on the real values.
+    dp_thermal_age = dp_thermal.age()
+    thermal_status = dp_thermal_failsafe(thermal_status, dp_thermal_age)
+    if dp_thermal_age > DP_THERMAL_STALE_S:
+      if not dp_thermal_stale:
+        cloudlog.error(f"dogpilot: no thermal read for {dp_thermal_age:.0f} s, treating the device as overheated")
+      dp_thermal_stale = True
+    elif dp_thermal_stale:
+      cloudlog.warning("dogpilot: thermal reads are back")
+      dp_thermal_stale = False
+
     # **** starting logic ****
 
     startup_conditions["up_to_date"] = params.get("Offroad_ConnectivityNeeded") is None or params.get_bool("DisableUpdates") or params.get_bool("SnoozeUpdate")
@@ -423,7 +597,7 @@ def hardware_thread(end_event, hw_queue) -> None:
     show_alert = (not onroad_conditions["device_temp_good"] or not startup_conditions["device_temp_engageable"]) and onroad_conditions["ignition"]
     set_offroad_alert_if_changed("Offroad_TemperatureTooHigh", show_alert, extra_text=extra_text)
 
-    if show_alert:
+    if show_alert or dp_thermal_stale:  # DogPilot: full fan while the temperatures are unknown too
       msg.deviceState.fanSpeedPercentDesired = 100
 
     # Handle offroad/onroad transition
@@ -506,7 +680,7 @@ def hardware_thread(end_event, hw_queue) -> None:
       msg.deviceState.lastAthenaPingTime = last_ping
 
     msg.deviceState.thermalStatus = thermal_status
-    pm.send("deviceState", msg)
+    dp_keepalive.send(msg)  # DogPilot: was pm.send("deviceState", msg); see DPDeviceStateKeepAlive
 
     statlog.gauge("free_space_percent", msg.deviceState.freeSpacePercent)
     statlog.gauge("gpu_usage_percent", msg.deviceState.gpuUsagePercent)
@@ -588,6 +762,7 @@ def main():
         break
   finally:
     end_event.set()
+    faulthandler.cancel_dump_traceback_later()
 
   for t in threads:
     t.join()
