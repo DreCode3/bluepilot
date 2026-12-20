@@ -2555,6 +2555,138 @@
           ]
         },
         {
+          "key": "DogPilotCurveBoost",
+          "widget": "option",
+          "title": "[DogPilot] Tight-Curve Boost (Angle)",
+          "description": "Scales the path angle up for large requests (above 1.8 m/s^2, full at 2.5 m/s^2, faded in from 40 to 50 mph). 1.0 = off.",
+          "min": 1.0,
+          "max": 1.5,
+          "step": 0.05,
+          "visibility": [
+            {
+              "type": "param",
+              "key": "FordPrefLateralControl",
+              "equals": 1
+            }
+          ],
+          "enablement": [
+            {
+              "type": "any",
+              "conditions": [
+                {
+                  "type": "param",
+                  "key": "FordPrefFirmwareLateral",
+                  "equals": false
+                },
+                {
+                  "type": "param",
+                  "key": "FordLateralFirmwareActive",
+                  "equals": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "DogPilotMidSpeedFactor",
+          "widget": "option",
+          "title": "[DogPilot] Mid-Speed Factor (Angle)",
+          "description": "Factor used above 35 mph in place of the Low Speed Adjustment Factor (handing over from 25 mph). 0 = off, otherwise 0.5-1.5.",
+          "min": 0.0,
+          "max": 1.5,
+          "step": 0.05,
+          "visibility": [
+            {
+              "type": "param",
+              "key": "FordPrefLateralControl",
+              "equals": 1
+            }
+          ],
+          "enablement": [
+            {
+              "type": "any",
+              "conditions": [
+                {
+                  "type": "param",
+                  "key": "FordPrefFirmwareLateral",
+                  "equals": false
+                },
+                {
+                  "type": "param",
+                  "key": "FordLateralFirmwareActive",
+                  "equals": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "DogPilotLookAhead",
+          "widget": "option",
+          "title": "[DogPilot] Curve Look-Ahead (Angle)",
+          "description": "Minimum extra look-ahead, in seconds, for the predicted-curvature half of the angle command. 0 = off.",
+          "min": 0.0,
+          "max": 0.3,
+          "step": 0.05,
+          "visibility": [
+            {
+              "type": "param",
+              "key": "FordPrefLateralControl",
+              "equals": 1
+            }
+          ],
+          "enablement": [
+            {
+              "type": "any",
+              "conditions": [
+                {
+                  "type": "param",
+                  "key": "FordPrefFirmwareLateral",
+                  "equals": false
+                },
+                {
+                  "type": "param",
+                  "key": "FordLateralFirmwareActive",
+                  "equals": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "key": "DogPilotExitGainHold",
+          "widget": "option",
+          "title": "[DogPilot] Exit Gain Hold (Angle)",
+          "description": "Seconds over which the in-curve gain is let go after a real curve (full below 55 mph, none from 65 mph). 0 = off.",
+          "min": 0.0,
+          "max": 5.0,
+          "step": 0.5,
+          "visibility": [
+            {
+              "type": "param",
+              "key": "FordPrefLateralControl",
+              "equals": 1
+            }
+          ],
+          "enablement": [
+            {
+              "type": "any",
+              "conditions": [
+                {
+                  "type": "param",
+                  "key": "FordPrefFirmwareLateral",
+                  "equals": false
+                },
+                {
+                  "type": "param",
+                  "key": "FordLateralFirmwareActive",
+                  "equals": false
+                }
+              ]
+            }
+          ]
+        },
+        {
           "key": "enable_human_turn_detection_curv",
           "widget": "toggle",
           "title": "[Lateral Tuning] Enable Human Turn Detection (Curvature)",
