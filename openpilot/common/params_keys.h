@@ -331,6 +331,18 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"enable_lane_full_mode_ang", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"custom_path_offset_ang", {PERSISTENT | BACKUP, FLOAT, "0.0"}},
     {"lane_centering_strength_ang", {PERSISTENT | BACKUP, FLOAT, "0.25"}},
+    {"DogPilotCurveBoost", {PERSISTENT | BACKUP, FLOAT, "1.0"}},
+    {"DogPilotMidSpeedFactor", {PERSISTENT | BACKUP, FLOAT, "0.0"}},
+    {"DogPilotLookAhead", {PERSISTENT | BACKUP, FLOAT, "0.0"}},
+    {"DogPilotExitGainHold", {PERSISTENT | BACKUP, FLOAT, "0.0"}},
+
+    // DogPilot: modeld settings (the angle-mode DogPilot keys above come from the lateral library's manifest:
+    // DogPilotCurveBoost 1.0 = off, DogPilotMidSpeedFactor 0 = off, DogPilotLookAhead s 0 = off, DogPilotExitGainHold s 0 = off)
+    {"DogPilotCurveCentering", {PERSISTENT | BACKUP, FLOAT, "0.0"}},  // curve-centering strength, 0 = off
+    {"DogPilotCurveWideCap", {PERSISTENT | BACKUP, BOOL, "0"}},  // curve-centering cap from lane width
+    {"DogPilotOffsetCurveFade", {PERSISTENT | BACKUP, FLOAT, "0.0"}},  // share of the camera offset faded in curves, 0 = off
+    {"DogPilotOffsetBySpeed", {PERSISTENT | BACKUP, BOOL, "0"}},  // CameraOffset from 65 mph, DogPilotCameraOffsetLow to 50 mph
+    {"DogPilotCameraOffsetLow", {PERSISTENT | BACKUP, FLOAT, "-0.05"}},  // camera offset up to 50 mph when by speed, m
 
     // BluePilot Ford lateral: firmware control steered this car at its last start (ford_lateral_support.py): the settings pages and
     // sunnylink grey the lateral tuning out with it. Not backed up: it describes one car
